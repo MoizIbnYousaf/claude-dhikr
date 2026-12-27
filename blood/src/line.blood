@@ -1,0 +1,150 @@
+/// The two lines: what changes all the time (model, context, cost, limits), and where we are (directory, Git, prayer).
+/// Colours stand in them as `\033[...m`, and the last step turns every backslash sign into what it says, also one in the
+/// name of a directory, as the script did.
+namespace statusline
+
+const BLUE: str = "\\033[38;2;122;162;247m"
+const GREEN: str = "\\033[38;2;158;206;106m"
+const PURPLE: str = "\\033[38;2;187;154;247m"
+const GOLD: str = "\\033[38;2;224;175;104m"
+const RED: str = "\\033[38;2;247;118;142m"
+const DIM: str = "\\033[38;2;86;95;137m"
+const MUTED: str = "\\033[38;2;115;122;162m"
+const RESET: str = "\\033[0m"
+
+/// Between two parts.
+const BETWEEN: str = "\\033[38;2;86;95;137m · \\033[0m"
+
+/// The model, how hard it thinks, and its modes.
+pub fn model_part(s: Session) -> str {
+    if s.model.is_empty() { return "" }
+    let m = s.model.clone()
+    let families: Vec<str> = ["fable", "opus", "sonnet", "haiku"]
+    for f in families {
+        // The first letter may be a capital.
+        if has_family(s.model, f) {
+            m = f.clone()
+            break
+        }
+    }
+    if s.effort == "low" { m.push(":lo") } else if s.effort == "high" { m.push(":hi") } else if s.effort == "xhigh" { m.push(":xh") } else if s.effort == "max" { m.push(":max") }
+    if s.thinking == "true" { m.push(" 💭") }
+    if s.fast_mode == "true" { m.push(" ⚡") }
+    "$PURPLE$m$RESET"
+}
+
+priv fn has_family(model: str, family: str) -> bool {
+    let rest: view str = family[1..]
+    let first = family.byte(0)
+    for i in 1..model.len() {
+        let b = model.byte(i - 1)
+        if (b == first || b == first - 32) && model.is_char_boundary(i) && model[i..].starts_with(rest) { return true }
+    }
+    false
+}
+
+/// What is left of the context until Claude Code compacts it, which it does about 33k tokens before the end.
+@overflow(wrap)
+pub fn context_part(s: Session) -> str needs { C } {
+    let size_text = until_point(s.ctx_size)
+    let used_text = until_point(s.ctx_used)
+    if (test_number(size_text) ?? 0) <= 0 { return "" }
+    // The comparison reads 010 as ten and the sum reads it as eight, or not at all. Then this part is left out.
+    let .Some(size) = sum(size_text) else { return "" }
+    let usable = if size - 33000 <= 0 { size } else { size - 33000 }
+    let counted = (test_number(used_text) ?? 0) > 0
+    let .Some(n) = sum(if counted { used_text } else { printf_whole(s.used_pct) ?? "0" }) else { return "" }
+    let used = if counted { n } else { n * size / 100 }
+    if usable == 0 { return "" }
+    let left = std.num.clamp(100 - used * 100 / usable, 0, 100)
+    let colour = if left > 50 { GREEN } else if left > 20 { GOLD } else { RED }
+    let filled = (left + 5) / 10
+    if left > 0 && filled == 0 { filled = 1 }
+    let bar = ""
+    for i in 0i64..10 { bar.push("${if i < filled { colour } else { DIM }}▰$RESET") }
+    "$BETWEEN$colour$left%$RESET ${DIM}left$RESET $bar"
+}
+
+priv fn until_point(s: str) -> str { s[0..(s.find(".") ?? s.len())].clone() }
+
+pub fn cost_part(s: Session) -> str needs { C } {
+    if s.cost.is_empty() || s.cost == "0" || s.cost == "0.0" { return "" }
+    "$BETWEEN$GOLD${printf_money(s.cost)}$RESET"
+}
+
+pub fn lines_part(s: Session) -> str {
+    let more = if (test_number(s.added) ?? 0) > 0 { "$GREEN+${s.added}$RESET" } else { "" }
+    let fewer = if (test_number(s.removed) ?? 0) > 0 { "$RED-${s.removed}$RESET" } else { "" }
+    if more.is_empty() && fewer.is_empty() { return "" }
+    "$BETWEEN$more${if more.is_empty() || fewer.is_empty() { "" } else { " " }}$fewer"
+}
+
+/// One limit: what is used, how far that is ahead of the clock, and when it starts again.
+@overflow(wrap)
+priv fn limit_text(used: str, resets: str, window: i64, label: str, now: i64) -> str needs { C } {
+    if used.is_empty() || resets.is_empty() { return "" }
+    let .Some(percent) = printf_whole(used) else { return "" }
+    let reset = until_point(resets)
+    if reset.is_empty() { return "" }
+    for i in 0..reset.len() { if reset.byte(i) < '0' || reset.byte(i) > '9' { return "" } }
+    let .Some(at) = sum(reset) else { return "" }
+    let .Some(spent) = sum(percent) else { return "" }
+    let left = std.num.max(at - now, 0)
+    let elapsed = std.num.max(100 * (window - left) / window, 0)
+    let ahead = spent - elapsed
+    let colour = if ahead <= 0 { GREEN } else if ahead <= 10 { GOLD } else { RED }
+    let until = if left >= 3600 { "${left / 3600}h${left % 3600 / 60}m" } else { "${left / 60}m" }
+    "$MUTED$label$RESET $colour$percent%$RESET $colour${if ahead > 0 { "+" } else { "" }}$ahead$RESET $DIM⟳$until$RESET"
+}
+
+pub fn limits_part(s: Session, now: i64) -> str needs { C } {
+    let five = limit_text(s.rl5_pct, s.rl5_reset, 18000, "5h", now)
+    let seven = limit_text(s.rl7_pct, s.rl7_reset, 604800, "7d", now)
+    if five.is_empty() && seven.is_empty() { return "" }
+    "$BETWEEN$five${if five.is_empty() || seven.is_empty() { "" } else { "$DIM | $RESET" }}$seven"
+}
+
+/// The project, and below it where Claude has gone since.
+pub fn directory_part(s: Session) -> str {
+    let root = s.project_dir.clone()
+    root.push("/")
+    let away = !s.project_dir.is_empty() && s.cwd != s.project_dir && s.cwd.starts_with(root)
+    let dir = base_name(if away { s.project_dir } else { s.cwd })
+    let out = if dir.is_empty() { "" } else { "$BLUE$dir$RESET" }
+    if away && s.cwd.len() > root.len() { out.push(" $GOLD▸ ${s.cwd[root.len()..]}$RESET") }
+    out
+}
+
+pub fn branch_part(b: Branch) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("$BETWEEN$GREEN")
+    out.push_bytes(b.name)
+    out.push_str(RESET)
+    if b.dirty > 0 { out.push_str(" $GOLD~${b.dirty}$RESET") }
+    if b.staged > 0 { out.push_str(" $GREEN+${b.staged}$RESET") }
+    out
+}
+
+/// The clock, the next prayer and the time until then, which turns gold and then red.
+pub fn prayer_part(p: Next, clock: str) -> str {
+    let countdown = if p.left >= 60 { "${p.left / 60}h${p.left % 60}m" } else { "${p.left}m" }
+    let near = p.left <= 15
+    let colour = if p.left > 15 { PURPLE } else if p.left > 5 { GOLD } else { RED }
+    let sign = if near { "$colour◆$RESET" } else { "$DIM◇$RESET" }
+    let dashes = if p.left > 60 { "$DIM ─── $RESET" } else if p.left > 15 { "$DIM ── $RESET" } else if p.left > 5 { "$GOLD ─ $RESET" } else { " " }
+    "  $DIM「$RESET $MUTED$clock$RESET $sign $BLUE${p.name}$RESET $DIM${p.time}$RESET$dashes$colour$countdown$RESET ${DIM}left 」$RESET"
+}
+
+/// `printf '%b\n%b'` of both lines, or of the only one. A line loses the separator that it starts with.
+pub fn put_together(one: [u8], two: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(one.len() + two.len())
+    let first = one[separator(one)..]
+    let second = two[separator(two)..]
+    if !push_escaped(mut out, first) { return out }
+    if !first.is_empty() && !second.is_empty() { out.push_byte('\n') }
+    let _ = push_escaped(mut out, second)
+    out
+}
+
+/// The length of the separator that `line` starts with.
+priv fn separator(line: [u8]) -> u64 { if line.starts_with(BETWEEN) { BETWEEN.len() } else { 0 } }

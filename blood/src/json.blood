@@ -1,0 +1,522 @@
+/// JSON as `jq` 1.8 (and 1.7) reads and prints it. The status line was a filter for jq, so its rules decide what comes
+/// out for odd input: several values in a row, numbers kept as they were written, and values before a mistake still count.
+namespace statusline
+
+pub enum Json {
+    Null
+    Flag { on: bool }
+    /// `text` is the number as jq prints it, `value` is what it counts with.
+    Number { text: str, value: f64 }
+    Text { s: str }
+    List { items: Vec<Json> }
+    Table { keys: Vec<str>, values: Vec<Json> }
+}
+
+/// The values in a text, up to the first mistake. `whole` tells that there was none.
+pub struct Documents {
+    pub values: Vec<Json>
+    pub whole: bool
+}
+
+/// A list or table that is still open.
+priv struct Open {
+    table: bool
+    keys: Vec<str>
+    values: Vec<Json>
+    /// The key before a colon, until its value is there.
+    key: Option<str>
+}
+
+/// jq refuses deeper nesting. A key that waits for its value counts as one level too.
+priv const JSON_DEPTH: u64 = 10000
+
+priv struct Reader {
+    open: Vec<Open>
+    depth: u64
+    /// A finished value that no comma or bracket has taken yet.
+    next: Option<Json>
+    done: Vec<Json>
+}
+
+priv struct Mistake {}
+
+/// A value outside every list and table is finished at once.
+priv fn json_settle(mut r: Reader) {
+    if !r.open.is_empty() { return }
+    let value: Option<Json> = std.mem.take(mut r.next)
+    match move value {
+        .Some(v) => r.done.push(move v),
+        .None => {}
+    }
+}
+
+priv fn json_put(mut r: Reader, move value: Json) fails { Mistake } {
+    if r.next.is_some() { fail Mistake {} }
+    r.next = .Some(move value)
+}
+
+priv fn json_set(mut o: Open, move key: str, move value: Json) {
+    for i in 0..o.keys.len() {
+        if o.keys[i] == key {
+            // A key that comes twice keeps its first place and its last value.
+            o.values[i] = move value
+            return
+        }
+    }
+    o.keys.push(move key)
+    o.values.push(move value)
+}
+
+/// Gives the waiting value to the list or table it stands in. False when there is none.
+priv fn json_take(mut r: Reader) -> bool fails { Mistake } {
+    let value: Option<Json> = std.mem.take(mut r.next)
+    match move value {
+        .None => { return false }
+        .Some(v) => {
+            let last = r.open.len() - 1
+            if r.open[last].table {
+                let key: Option<str> = std.mem.take(mut r.open[last].key)
+                match move key {
+                    .None => { fail Mistake {} }
+                    .Some(k) => {
+                        json_set(mut r.open[last], move k, move v)
+                        r.depth -= 1
+                    }
+                }
+            } else { r.open[last].values.push(move v) }
+        }
+    }
+    true
+}
+
+priv fn json_mark(mut r: Reader, mark: u8) fails { Mistake } {
+    if mark == '[' || mark == '{' {
+        if r.next.is_some() || r.depth >= JSON_DEPTH { fail Mistake {} }
+        r.open.push(Open { table: mark == '{', keys: [], values: [], key: .None })
+        r.depth += 1
+        return
+    }
+    if r.open.is_empty() { fail Mistake {} }
+    let last = r.open.len() - 1
+    if mark == ':' {
+        if !r.open[last].table || r.open[last].key.is_some() || r.depth >= JSON_DEPTH { fail Mistake {} }
+        let value: Option<Json> = std.mem.take(mut r.next)
+        match move value {
+            .Some(.Text(s)) => { r.open[last].key = .Some(move s) }
+            _ => { fail Mistake {} }
+        }
+        r.depth += 1
+        return
+    }
+    if mark == ',' {
+        if !json_take(mut r)? { fail Mistake {} }
+        return
+    }
+    if r.open[last].table != (mark == '}') { fail Mistake {} }
+    // `[1,]` and `{"a":}` are mistakes, `[]` and `{}` are not.
+    if !json_take(mut r)? && (!r.open[last].values.is_empty() || r.open[last].key.is_some()) { fail Mistake {} }
+    let closed = r.open.try_pop()
+    r.depth -= 1
+    match move closed {
+        .Some(o) => {
+            let Open { table, keys, values, key: _ } = move o
+            r.next = .Some(if table { Json.Table { keys: move keys, values: move values } } else { Json.List(move values) })
+        }
+        .None => {}
+    }
+    json_settle(mut r)
+}
+
+priv fn json_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// How jq writes a number that is too large for it.
+priv const JSON_HUGE: str = "1.7976931348623157e+308"
+
+/// The smallest exponent that jq holds. Below it a number is this zero.
+priv const JSON_TINY: i64 = -1147483646
+
+/// `digits` times ten to the `exponent`, as decNumber writes it: 1E+2 for 1e2, and 1.0 for 1.0.
+priv fn json_decimal(minus: bool, digits: str, exponent: i64) -> str {
+    let out = std.bytes.Bytes.with_capacity(digits.len() + 8)
+    if minus { out.push_byte('-') }
+    let count = digits.len().to_i64()
+    let point = count + exponent
+    if exponent <= 0 && point > -6 {
+        if exponent == 0 { out.push_str(digits) } else if point > 0 {
+            out.push_str(digits[0..point.to_u64()])
+            out.push_byte('.')
+            out.push_str(digits[point.to_u64()..])
+        } else {
+            out.push_str("0.")
+            for _ in 0..(-point) { out.push_byte('0') }
+            out.push_str(digits)
+        }
+    } else {
+        out.push_str(digits[0..1])
+        if count > 1 {
+            out.push_byte('.')
+            out.push_str(digits[1..])
+        }
+        out.push_byte('E')
+        if point > 0 { out.push_byte('+') }
+        out.push_i64(point - 1)
+    }
+    out.to_str() ?? ""
+}
+
+/// The number that `word` is for jq, which also takes 007, +5, .5, nan and infinity.
+pub fn json_number(word: str) -> Option<Json> {
+    let minus = word.starts_with("-")
+    let at: u64 = if minus || word.starts_with("+") { 1 } else { 0 }
+    let after: view str = word[at..]
+    let name = std.text.lower(after)
+    if name == "inf" || name == "infinity" {
+        return .Some(.Number { text: if minus { "-$JSON_HUGE" } else { JSON_HUGE.clone() }, value: if minus { std.f64.NEG_INFINITY } else { std.f64.INFINITY } })
+    }
+    if name.starts_with("nan") || name.starts_with("snan") {
+        let from: u64 = if name.starts_with("s") { 4 } else { 3 }
+        for i in from..name.len() { if name.byte(i) != '0' { return .None } }
+        return .Some(.Number { text: "null", value: std.f64.NAN })
+    }
+    let digits = std.bytes.Bytes.new()
+    let seen = false
+    let point = false
+    let exponent: i64 = 0
+    while at < word.len() {
+        let b = word.byte(at)
+        if b == '.' && !point { point = true } else if json_digit(b) {
+            seen = true
+            if b != '0' || !digits.is_empty() { digits.push_byte(b) }
+            if point { exponent -= 1 }
+        } else { break }
+        at += 1
+    }
+    if !seen { return .None }
+    if at < word.len() {
+        if word.byte(at) != 'e' && word.byte(at) != 'E' { return .None }
+        at += 1
+        let down = false
+        if at < word.len() && (word.byte(at) == '-' || word.byte(at) == '+') {
+            down = word.byte(at) == '-'
+            at += 1
+        }
+        if at == word.len() { return .None }
+        let power: i64 = 0
+        while at < word.len() {
+            if !json_digit(word.byte(at)) { return .None }
+            if power < 10000000000 { power = power * 10 + (word.byte(at) - '0').to_i64() }
+            at += 1
+        }
+        exponent += if down { -power } else { power }
+    }
+    let zero = digits.is_empty()
+    if zero { digits.push_byte('0') }
+    if exponent + digits.len().to_i64() - 1 > 999999999 {
+        if !zero { return json_number(if minus { "-inf" } else { "inf" }) }
+        exponent = 999999999
+    }
+    if exponent < JSON_TINY {
+        digits.clear()
+        digits.push_byte('0')
+        exponent = JSON_TINY
+    }
+    let text = json_decimal(minus, digits.to_str() ?? "0", exponent)
+    let value = std.num.parse_f64(text) ?? 0.0
+    .Some(.Number { text: move text, value })
+}
+
+priv fn json_word(word: [u8]) -> Json fails { Mistake } {
+    let s = std.bytes.to_str(word) ?? ""
+    if s == "true" { return .Flag(true) }
+    if s == "false" { return .Flag(false) }
+    if s == "null" { return .Null }
+    let .Some(n) = json_number(s) else { fail Mistake {} }
+    n
+}
+
+/// Four hexadecimal digits at `at`.
+priv fn json_hex(text: [u8], at: u64) -> Option<u32> {
+    if at + 4 > text.len() { return .None }
+    let n: u32 = 0
+    for i in at..(at + 4) {
+        let d = std.num.digit_value(text[i])
+        if d > 15 { return .None }
+        n = n * 16 + d.to_u32()
+    }
+    .Some(n)
+}
+
+priv fn json_push_code(mut out: std.bytes.Bytes, code: u32) {
+    if code < 0x80 { out.push_byte(code.to_u8()) } else if code < 0x800 {
+        out.push_byte((0xc0 | (code >> 6)).to_u8())
+        out.push_byte((0x80 | (code & 63)).to_u8())
+    } else if code < 0x10000 {
+        out.push_byte((0xe0 | (code >> 12)).to_u8())
+        out.push_byte((0x80 | ((code >> 6) & 63)).to_u8())
+        out.push_byte((0x80 | (code & 63)).to_u8())
+    } else {
+        out.push_byte((0xf0 | (code >> 18)).to_u8())
+        out.push_byte((0x80 | ((code >> 12) & 63)).to_u8())
+        out.push_byte((0x80 | ((code >> 6) & 63)).to_u8())
+        out.push_byte((0x80 | (code & 63)).to_u8())
+    }
+}
+
+/// How many bytes the character that starts with `b` has, 0 for a byte that starts none.
+priv fn json_width(b: u8) -> u64 {
+    if b < 0x80 { 1 } else if b >= 0xc2 && b < 0xe0 { 2 } else if b >= 0xe0 && b < 0xf0 { 3 } else if b >= 0xf0 && b < 0xf5 { 4 } else { 0 }
+}
+
+/// `bytes` as text. What is no UTF-8 becomes U+FFFD, one for as many bytes as jq takes together.
+pub fn json_mend(bytes: [u8]) -> str {
+    if (try std.bytes.to_str(bytes)) is .Ok(s) { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(bytes.len() + 16)
+    let at: u64 = 0
+    while at < bytes.len() {
+        let width = json_width(bytes[at])
+        let took: u64 = 1
+        let good = width > 0 && at + width <= bytes.len()
+        if width > 0 && !good { took = bytes.len() - at }
+        if good {
+            took = width
+            for i in 1..width {
+                if bytes[at + i] & 0xc0 != 0x80 {
+                    good = false
+                    took = i
+                    break
+                }
+            }
+        }
+        if good && std.bytes.is_valid_utf8(bytes[at..(at + took)]) { out.push_bytes(bytes[at..(at + took)]) } else { json_push_code(mut out, 0xfffd) }
+        at += took
+    }
+    out.to_str() ?? ""
+}
+
+/// What stands between two quotes.
+priv fn json_string(text: [u8]) -> str fails { Mistake } {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let at: u64 = 0
+    while at < text.len() {
+        let b = text[at]
+        at += 1
+        if b < 0x20 { fail Mistake {} }
+        if b != '\\' {
+            out.push_byte(b)
+            continue
+        }
+        if at == text.len() { fail Mistake {} }
+        let e = text[at]
+        at += 1
+        if e == '"' || e == '\\' || e == '/' { out.push_byte(e) } else if e == 'b' { out.push_byte(8) } else if e == 'f' { out.push_byte(12) } else if e == 'n' {
+            out.push_byte('\n')
+        } else if e == 'r' { out.push_byte('\r') } else if e == 't' { out.push_byte('\t') } else if e == 'u' {
+            let .Some(code) = json_hex(text, at) else { fail Mistake {} }
+            at += 4
+            if code >= 0xd800 && code < 0xdc00 {
+                if at + 6 > text.len() || text[at] != '\\' || text[at + 1] != 'u' { fail Mistake {} }
+                let .Some(low) = json_hex(text, at + 2) else { fail Mistake {} }
+                if low < 0xdc00 || low > 0xdfff { fail Mistake {} }
+                at += 6
+                code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00)
+            }
+            json_push_code(mut out, code)
+        } else { fail Mistake {} }
+    }
+    json_mend(out)
+}
+
+priv fn json_read(mut r: Reader, text: [u8]) fails { Mistake } {
+    let at: u64 = 0
+    // A byte order mark is skipped, and a part of one is a mistake.
+    if text.len() > 0 && text[0] == 0xef {
+        if text.len() < 3 || text[1] != 0xbb || text[2] != 0xbf { fail Mistake {} }
+        at = 3
+    }
+    while at < text.len() {
+        let b = text[at]
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            at += 1
+        } else if b == '"' {
+            let end = at + 1
+            while end < text.len() && text[end] != '"' { end += if text[end] == '\\' { 2 } else { 1 } }
+            if end >= text.len() { fail Mistake {} }
+            json_put(mut r, .Text(json_string(text[(at + 1)..end])?))?
+            json_settle(mut r)
+            at = end + 1
+        } else if b == '[' || b == ']' || b == '{' || b == '}' || b == ',' || b == ':' {
+            json_mark(mut r, b)?
+            at += 1
+        } else {
+            let end = at
+            while end < text.len() {
+                let c = text[end]
+                if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '"' || c == '[' || c == ']' || c == '{' || c == '}' || c == ',' || c == ':' { break }
+                end += 1
+            }
+            json_put(mut r, json_word(text[at..end])?)?
+            // Before `,` `:` `]` or `}` a value outside every list is a mistake, and jq does not hand it out first.
+            if end == text.len() || (text[end] != ',' && text[end] != ':' && text[end] != ']' && text[end] != '}') { json_settle(mut r) }
+            at = end
+        }
+    }
+    if !r.open.is_empty() { fail Mistake {} }
+}
+
+pub fn json_documents(text: [u8]) -> Documents {
+    let r = Reader { open: [], depth: 0, next: .None, done: [] }
+    let whole = (try json_read(mut r, text)).is_ok()
+    let Reader { done, open: _, depth: _, next: _ } = move r
+    Documents { values: move done, whole }
+}
+
+/// Where a filter of jq stops: the rest of it says nothing more about this value.
+pub struct Stop {}
+
+/// `.a.b.c // ...` for the path a.b.c: nothing when null or false stands there or a step is missing. A step into text, a
+/// number or a list stops the filter, as `//` does not help against that.
+pub fn Json.at(j: Json, path: str) -> Option<view Json> fails { Stop } {
+    let here: view Json = j
+    for step in path.split(".") {
+        if here is .Null { return .None }
+        let .Table { keys, values } = here else { fail Stop {} }
+        let found: Option<u64> = .None
+        for i in 0..keys.len() { if keys[i] == step { found = .Some(i) } }
+        let .Some(i) = found else { return .None }
+        here = values[i]
+    }
+    match here {
+        .Null => .None,
+        .Flag(on) => if on { .Some(here) } else { .None },
+        _ => .Some(here)
+    }
+}
+
+priv fn json_push_string(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let text: [u8] = s
+    for b in text {
+        if b == '"' || b == '\\' {
+            out.push_byte('\\')
+            out.push_byte(b)
+        } else if b == '\n' { out.push_str("\\n") } else if b == '\t' { out.push_str("\\t") } else if b == '\r' { out.push_str("\\r") } else if b == 8 {
+            out.push_str("\\b")
+        } else if b == 12 { out.push_str("\\f") } else if b < 0x20 || b == 0x7f {
+            let hex: str = "0123456789abcdef"
+            out.push_str("\\u00")
+            out.push_byte(hex.byte((b >> 4).to_u64()))
+            out.push_byte(hex.byte((b & 15).to_u64()))
+        } else { out.push_byte(b) }
+    }
+    out.push_byte('"')
+}
+
+priv fn json_line(mut out: std.bytes.Bytes, depth: u64) {
+    out.push_byte('\n')
+    for _ in 0..depth { out.push_str("  ") }
+}
+
+/// Prints `j` as jq does, two spaces a level.
+pub fn json_print(mut out: std.bytes.Bytes, j: Json, depth: u64) {
+    match j {
+        .Null => out.push_str("null"),
+        .Flag(on) => out.push_str(if on { "true" } else { "false" }),
+        .Number { text, .. } => out.push_str(text),
+        .Text(s) => json_push_string(mut out, s),
+        .List(items) => {
+            if items.is_empty() {
+                out.push_str("[]")
+                return
+            }
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                json_line(mut out, depth + 1)
+                json_print(mut out, items[i], depth + 1)
+            }
+            json_line(mut out, depth)
+            out.push_byte(']')
+        }
+        .Table { keys, values } => {
+            if keys.is_empty() {
+                out.push_str("{}")
+                return
+            }
+            out.push_byte('{')
+            for i in 0..keys.len() {
+                if i > 0 { out.push_byte(',') }
+                json_line(mut out, depth + 1)
+                json_push_string(mut out, keys[i])
+                out.push_str(": ")
+                json_print(mut out, values[i], depth + 1)
+            }
+            json_line(mut out, depth)
+            out.push_byte('}')
+        }
+    }
+}
+
+/// `jq -r`: text as it is, everything else as JSON, and a line end.
+pub fn json_raw(mut out: std.bytes.Bytes, j: Json) {
+    if j is .Text(s) { out.push_str(s) } else { json_print(mut out, j, 0) }
+    out.push_byte('\n')
+}
+
+/// A number that jq counted out itself: up to 17 digits, and 1e+17 where that is shorter by far.
+pub fn json_count(x: f64) -> str {
+    if std.f64.is_nan(x) { return "null" }
+    if std.f64.is_infinite(x) { return if x > 0.0 { JSON_HUGE.clone() } else { "-$JSON_HUGE" } }
+    if x == 0.0 { return if std.f64.copysign(1.0, x) < 0.0 { "-0" } else { "0" } }
+    let shortest = ""
+    std.text.push_f64_shortest(mut shortest, std.f64.abs(x))
+    // Its digits and where its point stands, whatever way the library wrote it.
+    let digits = std.bytes.Bytes.new()
+    let point: i64 = 0
+    let after = false
+    let at: u64 = 0
+    while at < shortest.len() && shortest.byte(at) != 'e' && shortest.byte(at) != 'E' {
+        let b = shortest.byte(at)
+        if b == '.' { after = true } else {
+            if b != '0' || !digits.is_empty() {
+                digits.push_byte(b)
+                if !after { point += 1 }
+            } else if after { point -= 1 }
+        }
+        at += 1
+    }
+    if at < shortest.len() { point += std.num.parse_i64(if shortest.byte(at + 1) == '+' { shortest[(at + 2)..] } else { shortest[(at + 1)..] }) ?? 0 }
+    let all = digits.to_str() ?? "0"
+    let kept = all.len()
+    while kept > 1 && all.byte(kept - 1) == '0' { kept -= 1 }
+    let text: view str = all[0..kept]
+    let count = text.len().to_i64()
+    let out = std.bytes.Bytes.new()
+    if x < 0.0 { out.push_byte('-') }
+    if point <= -4 || point > count + 15 {
+        out.push_str(text[0..1])
+        if count > 1 {
+            out.push_byte('.')
+            out.push_str(text[1..])
+        }
+        let power = point - 1
+        out.push_str(if power < 0 { "e-" } else { "e+" })
+        let size = if power < 0 { -power } else { power }
+        if size < 10 { out.push_byte('0') }
+        out.push_i64(size)
+    } else if point <= 0 {
+        out.push_str("0.")
+        for _ in 0..(-point) { out.push_byte('0') }
+        out.push_str(text)
+    } else if point >= count {
+        out.push_str(text)
+        for _ in 0..(point - count) { out.push_byte('0') }
+    } else {
+        let split = point.to_u64()
+        let head: view str = text[0..split]
+        let tail: view str = text[split..]
+        out.push_str(head)
+        out.push_byte('.')
+        out.push_str(tail)
+    }
+    out.to_str() ?? "0"
+}

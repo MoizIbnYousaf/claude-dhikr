@@ -1,0 +1,285 @@
+/// The rules of the status line, each with what the old script printed for it.
+namespace statusline
+
+priv fn check_number(word: str) -> str { if json_number(word) is .Some(.Number { text, .. }) { text.clone() } else { "refused" } }
+
+test "numbers stay as jq prints them" {
+    assert check_number("1.10") == "1.10"
+    assert check_number("1e2") == "1E+2"
+    assert check_number("100e-2") == "1.00"
+    assert check_number("0.000001") == "0.000001"
+    assert check_number("0.0000001") == "1E-7"
+    assert check_number("-0.0") == "-0.0"
+    assert check_number("007") == "7"
+    assert check_number(".5") == "0.5"
+    assert check_number("5.") == "5"
+    assert check_number("123456789012345678901234567890e-10") == "12345678901234567890.1234567890"
+    assert check_number("nan") == "null"
+    assert check_number("-Infinity") == "-1.7976931348623157e+308"
+    assert check_number("1e9999999999") == "1.7976931348623157e+308"
+    for wrong in ["1e", ".", "-", "1.2.3", "0x10", "nan1", "tru"] { assert check_number(wrong) == "refused" }
+}
+
+test "sums come out as jq prints them" {
+    assert json_count(76700.0) == "76700"
+    assert json_count(0.1) == "0.1"
+    assert json_count(1e17) == "1e+17"
+    assert json_count(123456789012345680.0) == "123456789012345680"
+    assert json_count(0.0001) == "0.0001"
+    assert json_count(0.00001234) == "1.234e-05"
+    assert json_count(50001.75) == "50001.75"
+    assert json_count(-5.0) == "-5"
+    assert json_count(0.0) == "0"
+}
+
+test "values before a mistake count, and none after it" {
+    let good = json_documents("1 [2] \"x\" {}")
+    assert good.whole && good.values.len() == 4
+    let cut = json_documents("{\"a\":1} [1,")
+    assert !cut.whole && cut.values.len() == 1
+    for wrong in ["1,2", "[1,]", "{\"a\":1,}", "{\"a\" 1}", "{a:1}", "[1 2]", "\"a\tb\"", "\"\\ud83d\"", "}", "\"open"] {
+        let read = json_documents(wrong)
+        assert !read.whole && read.values.is_empty()
+    }
+}
+
+test "text comes out whole" {
+    let out = std.bytes.Bytes.new()
+    for j in json_documents(r#"{"a":[],"b":{},"c":[1,{"d":"x\u007f\u0001\n/é\ud83d\ude00"}],"a":2}"#).values { json_raw(mut out, j) }
+    assert out.to_str()? == "{\n  \"a\": 2,\n  \"b\": {},\n  \"c\": [\n    1,\n    {\n      \"d\": \"x\\u007f\\u0001\\n/é😀\"\n    }\n  ]\n}\n"
+    assert json_mend([97, 255, 226, 130, 98, 237, 160, 128, 192]) == "a��b��"
+}
+
+test "missing values" {
+    let s = read_session("{}")
+    assert s.cwd == "" && s.cost == "0" && s.ctx_used == "0" && s.thinking == "false" && s.rl5_pct == ""
+    let t = read_session("{\"cwd\":\"/a\",\"model\":{\"id\":\"claude-x\",\"display_name\":null},\"workspace\":{\"current_dir\":null}}")
+    assert t.cwd == "/a" && t.model == "claude-x"
+}
+
+test "the filter stops where jq cannot take a step" {
+    let s = read_session("{\"cwd\":\"/a\",\"cost\":{\"total_cost_usd\":2},\"context_window\":\"x\",\"session_id\":\"s\"}")
+    assert s.cwd == "/a" && s.cost == "2" && s.ctx_size == "" && s.session_id == ""
+    let t = read_session("{\"context_window\":{\"current_usage\":{\"input_tokens\":\"many\"}},\"session_id\":\"s\"}")
+    assert t.ctx_size == "0" && t.ctx_used == "" && t.session_id == ""
+}
+
+test "a line end in a name moves everything after it" {
+    let s = read_session("{\"cwd\":\"/a\\nb\",\"model\":{\"id\":\"m\"}}")
+    assert s.cwd == "/a" && s.project_dir == "b" && s.model == "" && s.cost == "m"
+}
+
+test "numbers in a comparison" {
+    assert test_number("5") is .Some(5)
+    assert test_number(" +5 ") is .Some(5)
+    assert test_number("010") is .Some(10)
+    assert test_number("-9223372036854775808") is .Some(std.i64.MIN)
+    for wrong in ["", "5.5", "9223372036854775808", "0x10", "x", "1E+2"] { assert test_number(wrong) is .None }
+}
+
+test "sums as bash counts them" {
+    assert sum("") is .Some(0)
+    assert sum("10#05 * 60 + 10#32") is .Some(332)
+    assert sum("010 + 0x10") is .Some(24)
+    assert sum("10#-5 * 60 + 10#30") is .Some(-270)
+    assert sum("99999999999999999999") is .Some(7766279631452241919)
+    assert sum("inf") is .Some(0)
+    assert sum("7 / -2 % 2") is .Some(-1)
+    for wrong in ["08", "10#32 (EST)", "10#null", "1.5", "5 5", "3/0", "5+", "a[$(id)]", "65#1"] { assert sum(wrong) is .None }
+}
+
+priv fn check_escaped(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let _ = push_escaped(mut out, text)
+    out.to_str() ?? "?"
+}
+
+test "backslash signs in a name do what they say" {
+    assert check_escaped(r"a\tb\\c\q") == "a\tb\\c\\q"
+    assert check_escaped(r"\033[0m\0101\101\x41g") == "\u{1b}[0mAAAg"
+    assert check_escaped(r"ab\cde") == "ab"
+    assert check_escaped(r"end\") == "end\\"
+    assert check_escaped(r"\x") == "\\x"
+}
+
+test "names of directories" {
+    assert base_name("/a/b c/") == "b c"
+    assert base_name("//") == "/"
+    assert base_name("") == ""
+    assert base_name("-") == "-"
+    assert base_name("-n") == ""
+    assert directory_part(Session { cwd: "/p/a/src/x", project_dir: "/p/a" }) == "${BLUE}a$RESET $GOLD▸ src/x$RESET"
+    assert directory_part(Session { cwd: "/p/ab", project_dir: "/p/a" }) == "${BLUE}ab$RESET"
+}
+
+test "the checksum of cksum" {
+    assert check_sum("/tmp") == 2800740234
+    assert status_path("/t/", "", "/tmp") == "/t//claude-dhikr-git-solo-2800740234"
+}
+
+test "changes in git status" {
+    let (dirty, staged) = count_changes(" M a\nMM b\nA  c\nR  d -> e\nUU f\n D g\n?? h", true)
+    assert dirty == 3 && staged == 3
+}
+
+test "a stray byte in the counts hides what grep does not see" {
+    let after: Vec<u8> = ['M', 'M', 255]
+    assert count_changes(after, true) == (0, 1)
+    assert count_changes(after, false) == (1, 1)
+    let before: Vec<u8> = [255, 'M']
+    assert count_changes(before, true) == (0, 0)
+    assert count_changes("éM\nMMé\nAé", true) == (2, 2)
+    assert count_changes("éM", false) == (0, 0)
+}
+
+test "the answer of Git counts for five seconds" {
+    assert is_fresh(100, 100) && is_fresh(100, 105) && !is_fresh(100, 106)
+    assert is_fresh(101, 100) && !is_fresh(200, 100)
+}
+
+test "the next prayer" {
+    let times: Vec<str> = ["06:14", "12:18", "14:59", "16:46", "18:21"]
+    let noon = next_prayer(times, 720)
+    assert noon.name == "Dhuhr" && noon.time == "12:18pm" && noon.left == 18
+    // At the minute itself it is over.
+    let dhuhr = next_prayer(times, 738)
+    assert dhuhr.name == "Asr" && dhuhr.time == "2:59pm" && dhuhr.left == 161
+    let night = next_prayer(times, 1101)
+    assert night.name == "Fajr" && night.time == "6:14am" && night.left == 713
+    assert twelve_hours("00:05") == "12:05am"
+}
+
+test "a time that cannot be read is passed over" {
+    let times: Vec<str> = ["05:32 (EST)", "12:18", "null", "16:46", "18:21"]
+    assert next_prayer(times, 10).name == "Dhuhr"
+    assert next_prayer(times, 800).name == "Maghrib"
+    let night = next_prayer(times, 1400)
+    assert night.name == "Fajr" && night.time == "5:32 (EST)am" && night.left == 40
+}
+
+test "only a good answer is kept" {
+    for good in ["{\"code\":200}", "{\"code\":2e2}", "{\"code\":404}{\"code\":200.0}"] { assert is_good_answer(json_documents(good)) }
+    for bad in ["", "{}", "[]", "{\"code\":\"200\"}", "{\"code\":200}x", "{\"code\":200}{\"code\":404}", "{\"code\":200.00000000000000000001}", "<html>"] {
+        assert !is_good_answer(json_documents(bad))
+    }
+    assert timings_text(json_documents("{\"code\":200,\"data\":{\"timings\":{\"Fajr\":\"06:14\"}}}")) == "{\n  \"Fajr\": \"06:14\"\n}\n"
+    assert timings_text(json_documents("{\"code\":200}")) == "null\n"
+    assert timings_text(json_documents("{\"code\":200,\"data\":[]}")) == ""
+}
+
+test "the model and its modes" {
+    assert model_part(Session { model: "Opus 4.5", effort: "high", thinking: "true", fast_mode: "true" }) == "${PURPLE}opus:hi 💭 ⚡$RESET"
+    assert model_part(Session { model: "Sonnet Fable" }) == "${PURPLE}fable$RESET"
+    assert model_part(Session { model: "OPUS" }) == "${PURPLE}OPUS$RESET"
+    assert model_part(Session {}) == ""
+}
+
+test "the context that is left" {
+    provide { C } {
+        assert context_part(Session { ctx_size: "200000", ctx_used: "76700" }).contains("${GREEN}55%$RESET")
+        assert context_part(Session { ctx_size: "200000", ctx_used: "0", used_pct: "50.5" }).contains("${GOLD}41%$RESET")
+        assert context_part(Session { ctx_size: "200000", ctx_used: "190000" }).contains("${RED}0%$RESET")
+        assert context_part(Session { ctx_size: "0" }) == ""
+        // jq writes a million as 1E+6 when it came as 1e6, and bash cannot compare that.
+        assert context_part(Session { ctx_size: "1E+6" }) == ""
+    }
+}
+
+test "costs and lines" {
+    provide { C } {
+        assert cost_part(Session { cost: "1.2345" }) == "$BETWEEN$GOLD$$1.23$RESET"
+        assert cost_part(Session { cost: "nonsense" }) == "$BETWEEN$GOLD$$0.00$RESET"
+        assert cost_part(Session { cost: "0" }) == ""
+    }
+    assert lines_part(Session { added: "7", removed: "2" }) == "$BETWEEN$GREEN+7$RESET $RED-2$RESET"
+    assert lines_part(Session { added: "0", removed: "1.5" }) == ""
+}
+
+test "the limits run ahead of the clock or behind it" {
+    provide { C } {
+        let s = Session { rl5_pct: "60", rl5_reset: "10000", rl7_pct: "", rl7_reset: "" }
+        assert limits_part(s, 1000) == "$BETWEEN${MUTED}5h$RESET ${GOLD}60%$RESET ${GOLD}+10$RESET $DIM⟳2h30m$RESET"
+        assert limits_part(Session { rl5_pct: "60", rl5_reset: "2026-01-01" }, 1000) == ""
+        assert limits_part(Session { rl5_pct: "x", rl5_reset: "10000" }, 1000) == ""
+    }
+}
+
+test "a line starts without a separator" {
+    assert put_together("${BETWEEN}a", "${BETWEEN}b").to_str()? == "a\nb"
+    assert put_together("", "b").to_str()? == "b"
+    assert put_together(r"a\cb", "c").to_str()? == "a"
+}
+
+/// Another session that keeps the new day at one moment: right before this one opens the file named `before`, or where it
+/// makes sure of the folder, which is right before it asks the network.
+layer OtherSession(move before: str, move today: str): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if !before.is_empty() && path.ends_with(before) { keep_new_day(today) }
+        std.sys.Fs.open(path, how)?
+    }
+    fn make_dir_all(path: str) fails { std.sys.IoError } {
+        if before.is_empty() { keep_new_day(today) }
+        std.sys.Fs.make_dir_all(path)?
+    }
+    ..
+}
+
+priv fn keep_new_day(today: str) needs { std.sys.Fs } {
+    keep("/h/.cache/prayer-times/times.json", "new")
+    keep("/h/.cache/prayer-times/times.date", "$today\n")
+}
+
+/// What `read_times` finds when yesterday's times are kept and nothing answers the network.
+priv fn times_beside(before: str) -> str needs { C, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let today = date_text(std.i64.div_floor(std.sys.Clock.wall().ns, 1000000000), c"%Y-%m-%d")
+    let _ = try std.sys.Fs.make_dir_all("/h/.cache/prayer-times")
+    keep("/h/.cache/prayer-times/times.json", "yesterday")
+    keep("/h/.cache/prayer-times/times.date", "1999-01-01\n")
+    provide { OtherSession(before.clone(), today) } {
+        if read_times("/h") is .Some(k) { k.text.to_str() ?? "?" } else { "nothing" }
+    }
+}
+
+test "today's date never comes with yesterday's times" {
+    provide { C, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        assert times_beside("/times.date") == "new"
+        assert times_beside("no such file") == "yesterday"
+    }
+}
+
+test "the new day that another session kept meanwhile counts without a network" {
+    provide { C, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } { assert times_beside("") == "new" }
+}
+
+test "who reads while a file is kept finds all of the old text" {
+    provide { std.sys.MemFs } {
+        keep("/times.json", "yesterday")
+        let fd = std.sys.Fs.open("/times.json", .ReadNonBlock)?
+        defer std.sys.Fs.close_quiet(move fd)
+        keep("/times.json", "today")
+        let seen = std.bytes.Bytes.new()
+        while std.sys.Fs.read_some(fd, mut seen)? > 0 {}
+        assert seen.to_str()? == "yesterday"
+        assert std.sys.Fs.read_text("/times.json")? == "today"
+        assert std.sys.Fs.list("/")?.len() == 1
+    }
+}
+
+test "a link to the kept file stays a link" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.symlink("/real", "/times.json")?
+        keep("/times.json", "today")
+        assert std.sys.Fs.lstat("/times.json")?.kind is .Symlink
+        assert std.sys.Fs.read_text("/real")? == "today"
+    }
+}
+
+test "a program that is left behind is not waited for" {
+    provide { std.sys.SystemProcess } {
+        // The one left behind outlives the limit.
+        let said = ask("/bin/sh", ["-c", "sleep 9 & echo x"], 8 * SECOND)
+        assert said.ok && said.text.to_str()? == "x\n"
+        assert !ask("/bin/sh", ["-c", "echo x; exit 3"], 8 * SECOND).ok
+        assert ask("/bin/sh", ["-c", "echo x; sleep 3"], SECOND / 5).text.is_empty()
+    }
+}

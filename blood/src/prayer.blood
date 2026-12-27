@@ -1,0 +1,133 @@
+/// The next prayer and how long it is until then. The times of a day are asked for once and kept in ~/.cache.
+namespace statusline
+
+/// `curl` gets four seconds itself. This is for one that does not keep to them.
+priv const CURL_LIMIT: u64 = 5 * SECOND
+
+pub struct Next {
+    pub name: str
+    /// 5:07pm, or empty when the time cannot be read.
+    pub time: str
+    /// Minutes until then.
+    pub left: i64
+}
+
+/// Whether the answer says `"code": 200`, as `jq -e '.code == 200'` finds it: in the last value, with no mistake anywhere.
+pub fn is_good_answer(answer: Documents) -> bool {
+    if !answer.whole || answer.values.is_empty() { return false }
+    let last = answer.values.len() - 1
+    let .Some(.Number { text, value }) = answer.values[last].at("code") ?? .None else { return false }
+    if value != 200.0 { return false }
+    // jq compares the digits as they were written, so 200.00000000000000000001 is another number.
+    for i in 1..text.len() {
+        let b = text.byte(i)
+        if b == 'E' { break }
+        if b != '0' && b != '.' { return false }
+    }
+    true
+}
+
+/// `jq '.data.timings'`: what goes into the file.
+pub fn timings_text(answer: Documents) -> str {
+    let out = std.bytes.Bytes.new()
+    for j in answer.values {
+        // Only an object, or null, can be asked for a field.
+        let .Table { keys, values } = j else { continue }
+        let data: Option<u64> = keys.find_index { k => k == "data" }
+        let .Some(d) = data else {
+            out.push_str("null\n")
+            continue
+        }
+        match values[d] {
+            .Null => out.push_str("null\n"),
+            .Table { keys: names, values: inner } => {
+                let at: Option<u64> = names.find_index { k => k == "timings" }
+                if at is .Some(i) { json_print(mut out, inner[i], 0) } else { out.push_str("null") }
+                out.push_byte('\n')
+            }
+            _ => {}
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// `jq -r '.Fajr, .Dhuhr, .Asr, .Maghrib, .Isha'` on the file, and the five lines that `read` takes from it.
+pub fn kept_times(file: [u8]) -> Vec<str> {
+    let out = std.bytes.Bytes.new()
+    let documents = json_documents(file)
+    let names: Vec<str> = ["Fajr", "Dhuhr", "Asr", "Maghrib", "Isha"]
+    for j in documents.values {
+        if j is .Null {
+            for _ in names { out.push_str("null\n") }
+            continue
+        }
+        let .Table { keys, values } = j else { continue }
+        for name in names {
+            let at: Option<u64> = keys.find_index { k => k == name }
+            if at is .Some(i) { json_raw(mut out, values[i]) } else { out.push_str("null\n") }
+        }
+    }
+    read_lines(captured(out), 5)
+}
+
+priv fn before_colon(time: str) -> str { time[0..(time.find(":") ?? time.len())].clone() }
+
+priv fn after_colon(time: str) -> str {
+    let from: u64 = 0
+    for i in 0..time.len() { if time.byte(i) == ':' { from = i + 1 } }
+    time[from..].clone()
+}
+
+/// Minutes since midnight. `.None` when bash cannot count with it, as with "05:32 (EST)" and null.
+pub fn time_minutes(time: str) -> Option<i64> { sum("10#${before_colon(time)} * 60 + 10#${after_colon(time)}") }
+
+pub fn twelve_hours(time: str) -> str {
+    let .Some(hour) = sum("10#${before_colon(time)}") else { return "" }
+    let half = if hour >= 12 { "pm" } else { "am" }
+    if hour > 12 { hour -= 12 }
+    if hour == 0 { hour = 12 }
+    "$hour:${after_colon(time)}$half"
+}
+
+/// The first of the day's five `times` after `now`, in minutes since midnight. After the last it is tomorrow's Fajr,
+/// at the time of today's.
+@overflow(wrap)
+pub fn next_prayer(times: Vec<str>, now: i64) -> Next {
+    let names: Vec<str> = ["Fajr", "Dhuhr", "Asr", "Maghrib", "Isha"]
+    for i in 0..5 {
+        // A time that cannot be read is passed over.
+        if time_minutes(times[i]) is .Some(m) && now < m { return Next { name: names[i].clone(), time: twelve_hours(times[i]), left: m - now } }
+    }
+    Next { name: "Fajr", time: twelve_hours(times[0]), left: (time_minutes(times[0]) ?? 0) + 1440 - now }
+}
+
+/// The address of the times for the day of `seconds`.
+priv fn times_address(seconds: i64) -> str needs { C } {
+    let place = "latitude=$PRAYER_LAT&longitude=$PRAYER_LNG&method=$PRAYER_METHOD&school=$PRAYER_SCHOOL"
+    "https://api.aladhan.com/v1/timings/${date_text(seconds, c"%d-%m-%Y")}?$place"
+}
+
+priv fn wall_seconds() -> i64 needs { std.sys.Clock } { std.i64.div_floor(std.sys.Clock.wall().ns, 1000000000) }
+
+/// The bytes of today's times, asked for when the ones on disk are of another day. `.None` when there are none at all.
+/// Without a network it asks again at each refresh, as the script did.
+pub fn read_times(home: str) -> Option<Kept> needs { C, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let dir = "$home/.cache/prayer-times"
+    let file = "$dir/times.json"
+    let date_file = "$dir/times.date"
+    let now = wall_seconds()
+    let today = date_text(now, c"%Y-%m-%d")
+    // Another session may keep the new day right now. It writes the times first and then the date, so here the date comes
+    // first: with today's date, the times are today's too.
+    let same_day = if read_kept(date_file) is .Some(d) { (captured(d.text).to_str() ?? "") == today } else { false }
+    if same_day && read_kept(file) is .Some(k) { return .Some(k) }
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    let args: Vec<str> = ["-s", "--max-time", "4", "--connect-timeout", "2", times_address(now)]
+    let answer = json_documents(captured(ask("curl", args, CURL_LIMIT).text))
+    if is_good_answer(answer) {
+        keep(file, timings_text(answer))
+        keep(date_file, "$today\n")
+    }
+    // Read only now: while this one waited for the network, another session may have kept the new day.
+    read_kept(file)
+}

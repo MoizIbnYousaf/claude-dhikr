@@ -9,6 +9,7 @@ Dhikr spinner + prayer times statusline for Claude Code.
 - `src/settings.ts` - reads/writes `~/.claude/settings.json` (spinnerVerbs + statusLine keys)
 - `src/config.ts` - user config at `~/.claude-muslim/config.json` (lat, lng, method, school, city)
 - `statusline.sh` - bash script installed to `~/.claude/claude-dhikr-statusline.sh`, patched with user's coordinates at install time
+- `blood/` - the same statusline in Blood. Keep both alike: `cd blood && blood check && blood test`
 - `bin/claude-dhikr.js` - shebang wrapper that imports `dist/cli.js`
 
 ## Key contracts
