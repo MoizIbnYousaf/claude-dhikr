@@ -1,0 +1,100 @@
+/// What Claude Code says about the session, in the words that `jq` made of it.
+namespace statusline
+
+pub struct Session {
+    pub cwd: str = ""
+    pub project_dir: str = ""
+    pub model: str = ""
+    pub cost: str = ""
+    pub added: str = ""
+    pub removed: str = ""
+    pub ctx_size: str = ""
+    pub ctx_used: str = ""
+    pub used_pct: str = ""
+    pub effort: str = ""
+    pub thinking: str = ""
+    pub fast_mode: str = ""
+    pub session_id: str = ""
+    pub rl5_pct: str = ""
+    pub rl5_reset: str = ""
+    pub rl7_pct: str = ""
+    pub rl7_reset: str = ""
+}
+
+/// `(PATH // OTHER // ELSE)`, printed as `jq -r` does.
+priv fn say(mut out: std.bytes.Bytes, j: Json, path: str, other: str, otherwise: str) fails { Stop } {
+    if j.at(path)? is .Some(v) { json_raw(mut out, v) } else if !other.is_empty() && j.at(other)? is .Some(v) { json_raw(mut out, v) } else {
+        out.push_str(otherwise)
+        out.push_byte('\n')
+    }
+}
+
+/// `(PATH // 0 | if type == "number" then . else 0 end)`.
+priv fn say_number(mut out: std.bytes.Bytes, j: Json, path: str) fails { Stop } {
+    if j.at(path)? is .Some(.Number { text, .. }) { out.push_str(text) } else { out.push_byte('0') }
+    out.push_byte('\n')
+}
+
+/// The tokens in the context window: a number, or the numbers in an object. What cannot be added up stops the filter.
+priv fn used_tokens(j: Json) -> str fails { Stop } {
+    let .Some(usage) = j.at("context_window.current_usage")? else { return "0" }
+    if usage is .Number { text, .. } { return text.clone() }
+    if !(usage is .Table { .. }) { return "0" }
+    if usage.at("total_tokens")? is .Some(total) { return if total is .Number { text, .. } { text.clone() } else { "0" } }
+    let sum: f64 = 0.0
+    let numbers: u64 = 0
+    let texts: u64 = 0
+    let lists: u64 = 0
+    let tables: u64 = 0
+    let names: Vec<str> = ["input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"]
+    for name in names {
+        match usage.at(name)? {
+            .None => numbers += 1,
+            .Some(.Number { value, .. }) => {
+                numbers += 1
+                sum += value
+            }
+            .Some(.Text(_)) => texts += 1,
+            .Some(.List(_)) => lists += 1,
+            .Some(.Table { .. }) => tables += 1,
+            .Some(_) => { fail Stop {} }
+        }
+    }
+    if numbers == 4 { return json_count(sum) }
+    // Four texts, lists or tables add up too, to something that is no number.
+    if texts == 4 || lists == 4 || tables == 4 { "0" } else { fail Stop {} }
+}
+
+/// The seventeen answers for one value in the input, a line each.
+priv fn say_session(mut out: std.bytes.Bytes, j: Json) fails { Stop } {
+    say(mut out, j, "workspace.current_dir", "cwd", "")?
+    say(mut out, j, "workspace.project_dir", "", "")?
+    say(mut out, j, "model.display_name", "model.id", "")?
+    say(mut out, j, "cost.total_cost_usd", "", "0")?
+    say(mut out, j, "cost.total_lines_added", "", "0")?
+    say(mut out, j, "cost.total_lines_removed", "", "0")?
+    say_number(mut out, j, "context_window.context_window_size")?
+    out.push_str(used_tokens(j)?)
+    out.push_byte('\n')
+    say_number(mut out, j, "context_window.used_percentage")?
+    say(mut out, j, "effort.level", "", "")?
+    say(mut out, j, "thinking.enabled", "", "false")?
+    say(mut out, j, "fast_mode", "", "false")?
+    say(mut out, j, "session_id", "", "")?
+    say(mut out, j, "rate_limits.five_hour.used_percentage", "", "")?
+    say(mut out, j, "rate_limits.five_hour.resets_at", "", "")?
+    say(mut out, j, "rate_limits.seven_day.used_percentage", "", "")?
+    say(mut out, j, "rate_limits.seven_day.resets_at", "", "")?
+}
+
+pub fn read_session(input: [u8]) -> Session {
+    let text = std.bytes.Bytes.new()
+    let documents = json_documents(captured(input))
+    for j in documents.values { let _ = try say_session(mut text, j) }
+    let l = read_lines(captured(text), 17)
+    Session {
+        cwd: l[0].clone(), project_dir: l[1].clone(), model: l[2].clone(), cost: l[3].clone(), added: l[4].clone(), removed: l[5].clone()
+        ctx_size: l[6].clone(), ctx_used: l[7].clone(), used_pct: l[8].clone(), effort: l[9].clone(), thinking: l[10].clone(), fast_mode: l[11].clone()
+        session_id: l[12].clone(), rl5_pct: l[13].clone(), rl5_reset: l[14].clone(), rl7_pct: l[15].clone(), rl7_reset: l[16].clone()
+    }
+}

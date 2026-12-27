@@ -1,0 +1,8 @@
+/// Where the prayer times are for. `claude-dhikr` writes these into its shell script when it is set up: here they are
+/// part of the program, so a change means a new build.
+namespace statusline
+
+pub const PRAYER_LAT: str = "21.4225"
+pub const PRAYER_LNG: str = "39.8262"
+pub const PRAYER_METHOD: str = "4"
+pub const PRAYER_SCHOOL: str = "0"

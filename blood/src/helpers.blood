@@ -1,0 +1,80 @@
+/// Running `git` and `curl`, and the small files between two refreshes.
+namespace statusline
+
+pub const SECOND: u64 = 1000000000
+
+/// What a program wrote before it ended. `ok` is exit status 0.
+pub struct Said {
+    pub ok: bool = false
+    pub text: std.bytes.Bytes
+}
+
+/// Runs `program args 2>/dev/null` and never longer than `limit` nanoseconds: then it is stopped, and has said nothing.
+/// A program that it leaves behind with its output is not waited for.
+pub fn ask(program: str, args: Vec<str>, limit: u64) -> Said needs { std.sys.Process } {
+    if limit == 0 { return Said { text: std.bytes.Bytes.new() } }
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.stderr = .Null
+    cmd.timeout_ns = limit
+    match move (try std.sys.run_bytes(cmd, 0)) {
+        .Ok(out) => {
+            if out.timed_out || out.truncated { return Said { text: std.bytes.Bytes.new() } }
+            let std.sys.BytesOutput { status, stdout, .. } = move out
+            Said { ok: status is .Code(0), text: std.bytes.Bytes.from_vec(move stdout) }
+        }
+        .Err(_) => Said { text: std.bytes.Bytes.new() }
+    }
+}
+
+/// A plain file (`[ -f path ]`), its bytes and when it was written, in seconds.
+pub struct Kept {
+    pub text: std.bytes.Bytes
+    pub seconds: i64
+}
+
+pub fn read_kept(path: str) -> Option<Kept> needs { std.sys.Fs } {
+    // Opened this way, a pipe in the place of the file cannot make the line wait.
+    let fd = match move (try std.sys.Fs.open(path, .ReadNonBlock)) {
+        .Ok(f) => f,
+        .Err(_) => { return .None }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let info = match (try std.sys.Fs.stat_fd(fd)) {
+        .Ok(i) => i,
+        .Err(_) => { return .None }
+    }
+    if !(info.kind is .File) { return .None }
+    let text = std.bytes.Bytes.new()
+    while ((try std.sys.Fs.read_some(fd, mut text)).ok() ?? 0) > 0 {}
+    .Some(Kept { text: move text, seconds: std.i64.div_floor(info.modified.ns, 1000000000) })
+}
+
+/// Puts a file with `text` at `path` in one step, whatever was there. Many sessions refresh at the same moment, and each
+/// finds the old text or the new one, never an empty file. False when no file can be made there.
+pub fn replace_file(path: str, text: [u8]) -> bool needs { std.sys.Fs } {
+    // As the shell makes it: open to all but for the mask of this process.
+    let file = match move (try std.sys.AtomicFile.create(path, 0o666)) {
+        .Ok(f) => f,
+        .Err(_) => { return false }
+    }
+    if (try file.write_all(text)).is_err() {
+        std.sys.AtomicFile.abort(move file)
+        return false
+    }
+    (try std.sys.AtomicFile.commit(move file)).is_ok()
+}
+
+/// `echo ... > path`, in one step where that can be. A file that cannot be written is left out without a word.
+pub fn keep(path: str, text: [u8]) needs { std.sys.Fs } {
+    // A link stays a link, and a folder in which no file can be made may still hold one that can be written.
+    let is_link = if (try std.sys.Fs.lstat(path)).ok() is .Some(s) { s.kind is .Symlink } else { false }
+    if !is_link && replace_file(path, text) { return }
+    match move (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 0o666)) {
+        .Ok(fd) => {
+            let _ = try std.sys.Fs.write_all(fd, text)
+            std.sys.Fs.close_quiet(move fd)
+        }
+        .Err(_) => {}
+    }
+}

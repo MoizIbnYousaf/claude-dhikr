@@ -59,6 +59,18 @@ Claude Code reads `spinnerVerbs` from `~/.claude/settings.json`. This tool write
 
 The statusline is a bash script at `~/.claude/claude-dhikr-statusline.sh`. It receives Claude's session JSON on stdin and outputs ANSI text. Prayer times are fetched once daily from the [Aladhan API](https://aladhan.com/prayer-times-api) and cached at `~/.cache/prayer-times/`. The statusline also shows your directory, git branch, model, context usage, and session cost.
 
+### The statusline in Blood
+
+`blood/` holds the same statusline as one [Blood](https://github.com/anomalyco/blood) program, without bash and `jq`. The installer does not use it yet. To try it, put your place in `blood/src/settings.blood`, then:
+
+```sh
+cd blood
+blood test
+blood build -o bin/statusline
+```
+
+Point `statusLine.command` in `~/.claude/settings.json` at `blood/bin/statusline`. It still needs `curl` and `git`.
+
 ## Configuration
 
 Location and calculation method are stored at `~/.claude-muslim/config.json`:

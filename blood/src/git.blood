@@ -1,0 +1,78 @@
+/// The branch and what has changed, without a lock on the repository.
+namespace statusline
+
+/// How long all calls to Git may take together. The script waited as long as Git did.
+priv const GIT_LIMIT: u64 = 4 * SECOND
+
+/// The counts are kept this many seconds, so that a refresh does not get in the way of the Git that Claude runs.
+priv const GIT_KEPT: i64 = 5
+
+/// Whether an answer written at second `then` still counts at second `now`. One from the future is what a clock that was
+/// set back leaves behind, and must not count until the clock has caught up.
+pub fn is_fresh(then: i64, now: i64) -> bool { now - then <= GIT_KEPT && then - now <= GIT_KEPT }
+
+pub struct Branch {
+    /// Raw bytes: a branch may have any name.
+    pub name: std.bytes.Bytes
+    pub dirty: u64
+    pub staged: u64
+}
+
+/// Lines that `grep -c '^.[MD]'` and `grep -c '^[MADRC]'` count. `wide` says that the text is UTF-8.
+pub fn count_changes(status: [u8], wide: bool) -> (u64, u64) {
+    let dirty: u64 = 0
+    let staged: u64 = 0
+    let at: u64 = 0
+    while at < status.len() {
+        let end = at
+        while end < status.len() && status[end] != '\n' { end += 1 }
+        let line = status[at..end]
+        if line.len() > 0 {
+            let first = line[0]
+            if (first == 'M' || first == 'A' || first == 'D' || first == 'R' || first == 'C') && is_readable(line, 1, wide) { staged += 1 }
+            let second = if wide { json_width(first) } else { 1 }
+            if second > 0 && second < line.len() && is_readable(line, 0, wide) && (line[second] == 'M' || line[second] == 'D') && is_readable(line, second + 1, wide) {
+                dirty += 1
+            }
+        }
+        at = end + 1
+    }
+    (dirty, staged)
+}
+
+/// Whether a whole character stands at `at`, or the line ends there. `grep` looks one character past what it has found,
+/// and passes over the line when that is a stray byte.
+priv fn is_readable(line: [u8], at: u64, wide: bool) -> bool {
+    if !wide || at >= line.len() { return true }
+    let width = json_width(line[at])
+    width > 0 && at + width <= line.len() && std.bytes.is_valid_utf8(line[at..at + width])
+}
+
+/// Where the last `git status` of this session and repository is kept.
+pub fn status_path(dir: str, session_id: str, root: [u8]) -> str {
+    "$dir/claude-dhikr-git-${if session_id.is_empty() { "solo" } else { session_id }}-${check_sum(root)}"
+}
+
+pub fn read_branch(cwd: str, session_id: str) -> Option<Branch> needs { C, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if cwd.is_empty() { return .None }
+    let end = std.sys.Clock.now().saturating_add(GIT_LIMIT)
+    let root = ask("git", ["-C", cwd.clone(), "rev-parse", "--show-toplevel"], GIT_LIMIT)
+    if !root.ok { return .None }
+    let name = captured(ask("git", ["-C", cwd.clone(), "--no-optional-locks", "symbolic-ref", "--short", "-q", "HEAD"], end.saturating_sub(std.sys.Clock.now())).text)
+    if name.is_empty() { return .None }
+    let dir = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+    let path = status_path(dir, session_id, captured(root.text))
+    let kept = read_kept(path)
+    let now = std.i64.div_floor(std.sys.Clock.wall().ns, 1000000000)
+    let fresh = if kept is .Some(k) { is_fresh(k.seconds, now) } else { false }
+    let wide = has_wide_text()
+    let counts: (u64, u64) = if kept is .Some(k) { count_changes(k.text, wide) } else { (0, 0) }
+    if !fresh {
+        let status = ask("git", ["-C", cwd.clone(), "--no-optional-locks", "status", "--porcelain=v1", "-uno"], end.saturating_sub(std.sys.Clock.now()))
+        if status.ok {
+            let _ = replace_file(path, status.text)
+            counts = count_changes(status.text, wide)
+        }
+    }
+    .Some(Branch { name: move name, dirty: counts.0, staged: counts.1 })
+}

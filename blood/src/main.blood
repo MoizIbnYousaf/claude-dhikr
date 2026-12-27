@@ -1,0 +1,28 @@
+/// Claude Code's status line. It gets the session as JSON on its input at every refresh and prints two lines.
+namespace statusline
+
+pub fn main() -> u8 { provide { std.sys.Host, C } { show_line() } }
+
+/// The exit status: 1 when the lines could not be written.
+priv fn show_line() -> u8 needs { std.sys.Host, C } {
+    use_language()
+    let input = std.bytes.Bytes.new()
+    while ((try std.sys.Stdio.read_in(mut input)).ok() ?? 0) > 0 {}
+    let session = read_session(input)
+    let one = model_part(session)
+    one.push(context_part(session))
+    one.push(cost_part(session))
+    one.push(lines_part(session))
+    one.push(limits_part(session, wall_seconds()))
+    let two = std.bytes.Bytes.new()
+    two.push_str(directory_part(session))
+    if read_branch(session.cwd, session.session_id) is .Some(b) { two.push_bytes(branch_part(b)) }
+    if read_times(std.sys.Env.var("HOME") ?? "") is .Some(kept) {
+        // The time now, not the one at the start: Git and the network may have taken seconds.
+        let now = wall_seconds()
+        let minutes = (sum("10#${date_text(now, c"%H")} * 60 + 10#${date_text(now, c"%M")}")) ?? 0
+        let clock = std.text.lower(date_text(now, c"%l:%M%p").replace(" ", ""))
+        two.push_str(prayer_part(next_prayer(kept_times(kept.text), minutes), clock))
+    }
+    if (try std.sys.Stdio.write_out(put_together(one, two))).is_ok() { 0 } else { 1 }
+}
